@@ -33,10 +33,6 @@ dependencies = [
 local-embedding = [
     "sentence-transformers>=2.0",
 ]
-api = [
-    "fastapi>=0.100",
-    "uvicorn>=0.20",
-]
 vec = [
     "sqlite-vec>=0.1",
 ]
@@ -44,7 +40,7 @@ mcp = [
     "mcp[cli]>=1.27,<2",
 ]
 all = [
-    "meniscus[local-embedding,api,vec,mcp]",
+    "meniscus[local-embedding,vec,mcp]",
 ]
 dev = [
     "pytest>=7.0",

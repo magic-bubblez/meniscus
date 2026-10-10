@@ -14,6 +14,7 @@ from typing import Callable
 from meniscus import config
 from meniscus.embedding_interface import EmbeddingInterface
 from meniscus.exceptions import ModelUnavailableError
+from meniscus.meniscus_types import RetractionState
 from meniscus.time_bounds import normalize_time_window
 from meniscus.tokens import estimate_tokens
 from meniscus.vocab_reconciliation import normalize
@@ -142,8 +143,9 @@ def _collapse_by_source(
     for event_id, event_facts in by_event.items():
         fact_tokens = sum(estimate_tokens(f.text) for f in event_facts)
         row = conn.execute(
-            "SELECT content, timestamp, source FROM events WHERE id = ?",
-            (event_id,),
+            "SELECT content, timestamp, source FROM events "
+            "WHERE id = ? AND retraction_state = ?",
+            (event_id, RetractionState.ACTIVE),
         ).fetchone()
         if row is not None and fact_tokens >= estimate_tokens(row["content"]):
             output.append(
@@ -242,6 +244,8 @@ def recent_facts(
     if end_bound is not None:
         clauses.append("e.timestamp <= ?")
         params.append(end_bound)
+    clauses.append("e.retraction_state = ?")
+    params.append(RetractionState.ACTIVE)
     where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
     params.append(limit)
 
@@ -258,8 +262,9 @@ def get_event(conn: sqlite3.Connection, event_id: int) -> dict | None:
     """Return one raw source event with its facts (provenance handoff)."""
 
     event = conn.execute(
-        "SELECT id, content, timestamp, source FROM events WHERE id = ?",
-        (event_id,),
+        "SELECT id, content, timestamp, source FROM events "
+        "WHERE id = ? AND retraction_state = ?",
+        (event_id, RetractionState.ACTIVE),
     ).fetchone()
     if event is None:
         return None
@@ -300,8 +305,9 @@ def episode(
     high = (anchor_dt + timedelta(seconds=window_seconds)).isoformat()
     rows = conn.execute(
         "SELECT id, content, timestamp, source FROM events "
-        "WHERE timestamp BETWEEN ? AND ? ORDER BY timestamp ASC, id ASC",
-        (low, high),
+        "WHERE timestamp BETWEEN ? AND ? AND retraction_state = ? "
+        "ORDER BY timestamp ASC, id ASC",
+        (low, high, RetractionState.ACTIVE),
     ).fetchall()
     if not rows:
         return []
@@ -339,7 +345,8 @@ def _resolve_anchor(
         return start
     if anchor_event_id is not None:
         row = conn.execute(
-            "SELECT timestamp FROM events WHERE id = ?", (anchor_event_id,)
+            "SELECT timestamp FROM events WHERE id = ? AND retraction_state = ?",
+            (anchor_event_id, RetractionState.ACTIVE),
         ).fetchone()
         return row["timestamp"] if row is not None else None
     if anchor_text:
@@ -532,8 +539,11 @@ def _facts_for_entity_ids(conn: sqlite3.Connection, entity_ids: set[int]) -> set
         return set()
     placeholders = ",".join("?" for _ in entity_ids)
     rows = conn.execute(
-        f"SELECT DISTINCT fact_id FROM fact_entity_edges WHERE entity_id IN ({placeholders})",
-        sorted(entity_ids),
+        f"SELECT DISTINCT fe.fact_id FROM fact_entity_edges fe "
+        f"JOIN facts f ON f.id = fe.fact_id "
+        f"JOIN events e ON e.id = f.event_id "
+        f"WHERE fe.entity_id IN ({placeholders}) AND e.retraction_state = ?",
+        [*sorted(entity_ids), RetractionState.ACTIVE],
     ).fetchall()
     return {int(row["fact_id"]) for row in rows}
 
@@ -580,8 +590,8 @@ def _text_fact_scores(
     match_expr = _sanitize_fts_query(text)
     if not match_expr:
         return []
-    clauses = ["facts_fts MATCH ?"]
-    params: list[object] = [match_expr]
+    clauses = ["facts_fts MATCH ?", "e.retraction_state = ?"]
+    params: list[object] = [match_expr, RetractionState.ACTIVE]
     if start_bound is not None:
         clauses.append("e.timestamp >= ?")
         params.append(start_bound)
@@ -625,11 +635,22 @@ def _vector_fact_scores(
     scored: list[tuple[int, float]] = []
     for row in rows:
         fact_id = int(row["fact_id"])
+        if not _fact_is_active(conn, fact_id):
+            continue
         embedding = _fact_embedding(conn, fact_id)
         if embedding is None:
             continue
         scored.append((fact_id, cosine_similarity(query_embedding, embedding)))
     return scored
+
+
+def _fact_is_active(conn: sqlite3.Connection, fact_id: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM facts f JOIN events e ON e.id = f.event_id "
+        "WHERE f.id = ? AND e.retraction_state = ?",
+        (fact_id, RetractionState.ACTIVE),
+    ).fetchone()
+    return row is not None
 
 
 def _fact_embedding(conn: sqlite3.Connection, fact_id: int) -> list[float] | None:
@@ -702,8 +723,9 @@ def _hydrate_fact(
 ) -> Fact | None:
     row = conn.execute(
         "SELECT f.id, f.text, f.event_id, e.timestamp, e.source "
-        "FROM facts f JOIN events e ON e.id = f.event_id WHERE f.id = ?",
-        (fact_id,),
+        "FROM facts f JOIN events e ON e.id = f.event_id "
+        "WHERE f.id = ? AND e.retraction_state = ?",
+        (fact_id, RetractionState.ACTIVE),
     ).fetchone()
     if row is None:
         return None

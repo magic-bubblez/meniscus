@@ -184,3 +184,85 @@ def test_purge_deletes_embeddings_when_vec_available(conn):
     assert conn.execute(
         "SELECT COUNT(*) FROM fact_embeddings WHERE fact_id = ?", (fact_id,)
     ).fetchone()[0] == 0
+
+
+from meniscus.fact_retrieval import episode, get_event, recent_facts, retrieve, search_facts
+
+
+def _fact_setup(conn):
+    a = _make_event(conn, "we migrated the auth service to oauth", "2026-01-05T12:00:00+00:00")
+    fa = _add_fact(conn, a, "migrated the auth service to oauth tokens")
+    b = _make_event(conn, "auth retro notes", "2026-01-05T12:10:00+00:00")
+    fb = _add_fact(conn, b, "the oauth migration retro went well")
+    return a, fa, b, fb
+
+
+def test_tombstone_hides_from_search_and_retrieve(conn):
+    a, _fa, b, _fb = _fact_setup(conn)
+    tombstone_event(conn, a)
+    assert {f.event_id for f in search_facts(conn, text="oauth")} == {b}
+    assert {u.event_id for u in retrieve(conn, text="oauth")} == {b}
+
+
+def test_tombstone_hides_from_recent_facts(conn):
+    a, _fa, b, _fb = _fact_setup(conn)
+    tombstone_event(conn, a)
+    assert {f.event_id for f in recent_facts(conn)} == {b}
+
+
+def test_tombstone_hides_from_get_event(conn):
+    a, _fa, _b, _fb = _fact_setup(conn)
+    tombstone_event(conn, a)
+    assert get_event(conn, a) is None
+
+
+def test_tombstone_hides_from_episode_reconstruction(conn):
+    a, _fa, b, _fb = _fact_setup(conn)
+    tombstone_event(conn, a)
+    episodes = episode(conn, at="2026-01-05T12:10:00+00:00")
+    event_ids = {ev.event_id for ep in episodes for ev in ep.events}
+    assert a not in event_ids
+    assert b in event_ids
+
+
+def test_undo_restores_every_read_path(conn):
+    a, _fa, _b, _fb = _fact_setup(conn)
+    tombstone_event(conn, a)
+    undo_tombstone(conn, a)
+    assert a in {f.event_id for f in search_facts(conn, text="oauth")}
+    assert get_event(conn, a) is not None
+
+
+def test_entity_door_excludes_tombstoned(conn):
+    a, fa, _b, _fb = _fact_setup(conn)
+    conn.execute(
+        "INSERT INTO entities (canonical_name, normalized_form, created_at) "
+        "VALUES ('OAuth', 'oauth', '2026-01-05T12:00:00+00:00')"
+    )
+    entity_id = int(conn.execute("SELECT id FROM entities").fetchone()["id"])
+    conn.execute(
+        "INSERT INTO fact_entity_edges (fact_id, entity_id) VALUES (?, ?)", (fa, entity_id)
+    )
+    conn.commit()
+    tombstone_event(conn, a)
+    assert search_facts(conn, entity="OAuth") == []
+
+
+def test_purged_event_invisible_to_reads(conn):
+    a, _fa, _b, _fb = _fact_setup(conn)
+    purge_event(conn, a)
+    assert get_event(conn, a) is None
+    assert a not in {f.event_id for f in recent_facts(conn)}
+
+
+def test_pipeline_skips_tombstoned_pending_events(conn):
+    (event_id,) = ingest_event(conn, "pending secret turn", "test")
+    tombstone_event(conn, event_id)
+
+    from meniscus.pipeline import process_pending_events
+
+    class ExplodingModel:
+        def generate_structured(self, prompt, response_model):  # pragma: no cover
+            raise AssertionError("a tombstoned pending event must never reach the model")
+
+    assert process_pending_events(conn, ExplodingModel(), None) == []

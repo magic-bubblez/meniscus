@@ -20,7 +20,7 @@ from meniscus.exceptions import ModelUnavailableError
 from meniscus.identity import extraction_uid, fact_uid
 from meniscus.models import ExtractionResult
 from meniscus.model_interface import ModelInterface
-from meniscus.meniscus_types import ExtractionStatus
+from meniscus.meniscus_types import ExtractionStatus, RetractionState
 from meniscus.vocab_reconciliation import reconcile_entities
 
 logger = logging.getLogger(__name__)
@@ -198,8 +198,9 @@ def process_pending_events(
 
     rows = conn.execute(
         "SELECT id, source, content, timestamp FROM events "
-        "WHERE extraction_status = ? ORDER BY timestamp ASC, id ASC",
-        (ExtractionStatus.PENDING,),
+        "WHERE extraction_status = ? AND retraction_state = ? "
+        "ORDER BY timestamp ASC, id ASC",
+        (ExtractionStatus.PENDING, RetractionState.ACTIVE),
     ).fetchall()
     pending = [(int(r["id"]), r["source"], r["content"], r["timestamp"]) for r in rows]
     return _process_events_batch(
@@ -279,9 +280,9 @@ def import_and_process(
     placeholders = ",".join("?" for _ in event_ids)
     rows = conn.execute(
         f"SELECT id, source, content, timestamp FROM events "
-        f"WHERE id IN ({placeholders}) AND extraction_status = ? "
+        f"WHERE id IN ({placeholders}) AND extraction_status = ? AND retraction_state = ? "
         f"ORDER BY timestamp ASC, id ASC",
-        [*event_ids, ExtractionStatus.PENDING],
+        [*event_ids, ExtractionStatus.PENDING, RetractionState.ACTIVE],
     ).fetchall()
     pending = [(int(r["id"]), r["source"], r["content"], r["timestamp"]) for r in rows]
     _process_events_batch(

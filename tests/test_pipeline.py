@@ -122,3 +122,24 @@ def test_import_and_process_parallel(conn, tmp_path):
     assert conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0] == 3
     assert conn.execute("SELECT COUNT(*) FROM fact_entity_edges").fetchone()[0] == 3
     assert progress[-1] == (3, 3)               # progress reported to completion
+
+
+def test_store_facts_assigns_recomputable_uids(conn):
+    from meniscus.entity_extractor import EXTRACTION_PROMPT_VERSION
+    from meniscus.identity import extraction_uid, fact_uid
+
+    ingest_and_process(
+        conn, content="uids please", source="cli", model=FakeModel(), embedding_model=None
+    )
+
+    event = conn.execute("SELECT uid FROM events").fetchone()
+    run = conn.execute(
+        "SELECT uid, provider, model, extracted_at FROM extractions"
+    ).fetchone()
+    assert run["uid"] == extraction_uid(
+        event["uid"], run["provider"], run["model"],
+        EXTRACTION_PROMPT_VERSION, run["extracted_at"],
+    )
+    fact = conn.execute("SELECT uid, position, text FROM facts").fetchone()
+    assert fact["uid"] == fact_uid(run["uid"], fact["position"], fact["text"])
+    assert fact["uid"] is not None and len(fact["uid"]) == 64

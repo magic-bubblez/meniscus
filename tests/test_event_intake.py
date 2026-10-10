@@ -63,3 +63,9 @@ def test_ingest_directory(conn, tmp_path: Path):
     (tmp_path / "c.py").write_text("c")
     event_ids = ingest_directory(conn, str(tmp_path))
     assert len(event_ids) == 2
+
+
+def test_ingest_event_sets_uid_to_content_hash(conn):
+    ingest_event(conn, "hello uid", "cli")
+    row = conn.execute("SELECT content_hash, uid FROM events").fetchone()
+    assert row["uid"] == row["content_hash"] == compute_content_hash("hello uid", "cli")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Generator
 
@@ -19,10 +20,15 @@ from meniscus.exceptions import (
     EmbeddingDimensionMismatchError,
 )
 from meniscus.home import DATABASE_FILENAME
+from meniscus.identity import extraction_uid, fact_uid
 
 _VECTOR_MARKER = "-- VECTOR SEARCH"
 _SCHEMA_VERSION_KEY = "schema_version"
 _EMBEDDING_DIMENSIONS_KEY = "embedding_dimensions"
+_UID_COLUMN = "uid"
+_UID_TABLES: tuple[str, ...] = ("events", "extractions", "facts")
+_BACKUP_TIMESTAMP_FORMAT = "%Y%m%dT%H%M%SZ"
+_BACKUP_NAME_TEMPLATE = "{name}.pre-migration-v{version}.{stamp}.bak"
 
 
 def get_db_path() -> Path:
@@ -150,11 +156,136 @@ def _migration_001_drop_events_fts(conn: sqlite3.Connection) -> None:
 # Ordered migrations that converge an existing database on the current schema.
 # Append a new (version, migration) pair — never renumber or edit a shipped one —
 # and raise SCHEMA_VERSION to match.
+def _migration_002_content_derived_uids(conn: sqlite3.Connection) -> None:
+    """Give events, extractions, and facts a content-derived global identity.
+
+    Integer rowid PKs are device-local and collide when two replicas merge;
+    the ``uid`` column (hex SHA-256 over the record's identity tuple — see
+    ``meniscus/identity.py``) is the merge/export identity.  Integer PKs stay:
+    they remain the internal FK keys and are required by facts_fts
+    (content_rowid='id') and fact_embeddings (fact_id).
+
+    Idempotent: skips the ADD COLUMN when schema.sql already declared the
+    column (fresh databases), backfills only NULL uids, and creates the
+    unique indexes with IF NOT EXISTS.
+    """
+
+    for table in _UID_TABLES:
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if _UID_COLUMN not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {_UID_COLUMN} TEXT")
+
+    # Events: identity IS the existing unique content hash.
+    conn.execute("UPDATE events SET uid = content_hash WHERE uid IS NULL")
+
+    # Extractions: hash of (event uid, provider, model, prompt_version, extracted_at).
+    extraction_rows = conn.execute(
+        "SELECT x.id, e.uid AS event_uid, x.provider, x.model, "
+        "x.prompt_version, x.extracted_at "
+        "FROM extractions x JOIN events e ON e.id = x.event_id "
+        "WHERE x.uid IS NULL"
+    ).fetchall()
+    conn.executemany(
+        "UPDATE extractions SET uid = ? WHERE id = ?",
+        (
+            (
+                extraction_uid(
+                    row["event_uid"],
+                    row["provider"],
+                    row["model"],
+                    row["prompt_version"],
+                    row["extracted_at"],
+                ),
+                row["id"],
+            )
+            for row in extraction_rows
+        ),
+    )
+
+    # Facts: hash of (extraction uid, position, text).
+    fact_rows = conn.execute(
+        "SELECT f.id, x.uid AS extraction_uid, f.position, f.text "
+        "FROM facts f JOIN extractions x ON x.id = f.extraction_id "
+        "WHERE f.uid IS NULL"
+    ).fetchall()
+    conn.executemany(
+        "UPDATE facts SET uid = ? WHERE id = ?",
+        (
+            (fact_uid(row["extraction_uid"], row["position"], row["text"]), row["id"])
+            for row in fact_rows
+        ),
+    )
+
+    # Verify before locking in the unique indexes: every row has a uid and no
+    # two rows share one.  A failure raises and rolls back the whole migration
+    # transaction — the database is untouched and the pre-migration backup stands.
+    for table in _UID_TABLES:
+        null_count = conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE {_UID_COLUMN} IS NULL"
+        ).fetchone()[0]
+        if null_count:
+            raise DatabaseError(
+                f"uid migration failed: {null_count} {table} row(s) left without a uid"
+            )
+        duplicate = conn.execute(
+            f"SELECT {_UID_COLUMN} FROM {table} "
+            f"GROUP BY {_UID_COLUMN} HAVING COUNT(*) > 1 LIMIT 1"
+        ).fetchone()
+        if duplicate is not None:
+            raise DatabaseError(
+                f"uid migration failed: duplicate uid in {table}: {duplicate[0]} — "
+                "two rows share an identity tuple; resolve manually before migrating"
+            )
+
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_events_uid ON events(uid)")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_extractions_uid ON extractions(uid)"
+    )
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_facts_uid ON facts(uid)")
+
+
 _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (1, _migration_001_drop_events_fts),
+    (2, _migration_002_content_derived_uids),
 )
 
 SCHEMA_VERSION = max(version for version, _ in _MIGRATIONS)
+
+
+def _database_file(conn: sqlite3.Connection) -> Path | None:
+    """The on-disk file behind the main database, or None (e.g. :memory:)."""
+
+    row = conn.execute("PRAGMA database_list").fetchone()
+    file_path = row["file"] if row is not None else ""
+    return Path(file_path) if file_path else None
+
+
+def _backup_before_migration(conn: sqlite3.Connection, current_version: int) -> Path | None:
+    """Snapshot the database file before migrating; None when there is nothing to lose.
+
+    Uses the SQLite online backup API, which is WAL-safe — a plain file copy of
+    the .db would miss pages still living in the -wal file.  Fresh databases
+    (no events yet) are not backed up: every first init would otherwise litter
+    a .bak alongside each new database, including in tests.
+    """
+
+    path = _database_file(conn)
+    if path is None or not path.exists():
+        return None
+    has_events = conn.execute("SELECT EXISTS(SELECT 1 FROM events)").fetchone()[0]
+    if not has_events:
+        return None
+
+    stamp = datetime.now(timezone.utc).strftime(_BACKUP_TIMESTAMP_FORMAT)
+    backup_path = path.with_name(
+        _BACKUP_NAME_TEMPLATE.format(name=path.name, version=current_version, stamp=stamp)
+    )
+    destination = sqlite3.connect(str(backup_path))
+    try:
+        conn.backup(destination)
+    finally:
+        destination.close()
+    return backup_path
 
 
 def _migrate_schema(conn: sqlite3.Connection) -> None:
@@ -170,6 +301,8 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
 
     if current >= SCHEMA_VERSION:
         return
+
+    _backup_before_migration(conn, current)
 
     # SQLite makes DDL transactional, so a partially applied migration set can
     # never be recorded as complete.

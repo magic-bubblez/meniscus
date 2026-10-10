@@ -17,6 +17,7 @@ from meniscus.embedding_interface import EmbeddingInterface
 from meniscus.entity_extractor import EXTRACTION_PROMPT_VERSION, extract_entities
 from meniscus.event_intake import ingest_event
 from meniscus.exceptions import ModelUnavailableError
+from meniscus.identity import extraction_uid, fact_uid
 from meniscus.models import ExtractionResult
 from meniscus.model_interface import ModelInterface
 from meniscus.meniscus_types import ExtractionStatus
@@ -73,19 +74,33 @@ def _store_facts(
 
     provider, model_name = _extraction_provenance()
     extracted_at = datetime.now(timezone.utc).isoformat()
+    event_uid = conn.execute(
+        "SELECT uid FROM events WHERE id = ?", (event_id,)
+    ).fetchone()["uid"]
+    run_uid = extraction_uid(
+        event_uid, provider, model_name, EXTRACTION_PROMPT_VERSION, extracted_at
+    )
     cursor = conn.execute(
         "INSERT INTO extractions "
-        "(event_id, provider, model, prompt_version, extracted_at) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (event_id, provider, model_name, EXTRACTION_PROMPT_VERSION, extracted_at),
+        "(event_id, provider, model, prompt_version, extracted_at, uid) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (event_id, provider, model_name, EXTRACTION_PROMPT_VERSION, extracted_at, run_uid),
     )
     extraction_id = int(cursor.lastrowid)
     fact_rows: list[tuple[int, str]] = []
     for position, fact in enumerate(extraction_result.facts):
         cur = conn.execute(
-            "INSERT INTO facts (event_id, extraction_id, text, position, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (event_id, extraction_id, fact, position, extracted_at),
+            "INSERT INTO facts "
+            "(event_id, extraction_id, text, position, created_at, uid) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                event_id,
+                extraction_id,
+                fact,
+                position,
+                extracted_at,
+                fact_uid(run_uid, position, fact),
+            ),
         )
         fact_rows.append((int(cur.lastrowid), fact))
     return fact_rows

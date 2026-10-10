@@ -7,6 +7,10 @@ CREATE TABLE IF NOT EXISTS events (
     extraction_status TEXT NOT NULL DEFAULT 'pending',
     content_hash TEXT NOT NULL,
     source_id TEXT,
+    -- Content-derived global identity (= content_hash, kept under the uniform
+    -- uid name).  Unique index created by migration 002 in db.py for both
+    -- fresh and migrated databases.
+    uid TEXT,
     UNIQUE(content_hash)
 );
 
@@ -30,7 +34,10 @@ CREATE TABLE IF NOT EXISTS extractions (
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
     prompt_version TEXT NOT NULL,
-    extracted_at TEXT NOT NULL
+    extracted_at TEXT NOT NULL,
+    -- Content-derived global identity: sha256 over (event uid, provider,
+    -- model, prompt_version, extracted_at) — see meniscus/identity.py.
+    uid TEXT
 );
 
 -- Distilled atomic facts: the retrieval unit; time inherited from events(timestamp).
@@ -40,7 +47,10 @@ CREATE TABLE IF NOT EXISTS facts (
     extraction_id INTEGER NOT NULL REFERENCES extractions(id),
     text TEXT NOT NULL,
     position INTEGER NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    -- Content-derived global identity: sha256 over (extraction uid, position,
+    -- text) — see meniscus/identity.py.
+    uid TEXT
 );
 
 -- Claim-level entity links (which entities each fact involves), built deterministically.

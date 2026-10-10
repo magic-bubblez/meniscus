@@ -266,3 +266,150 @@ def test_default_db_path_follows_meniscus_home(tmp_path, monkeypatch):
     monkeypatch.setattr(home, "MENISCUS_HOME", tmp_path / "isolated-home")
 
     assert db.get_db_path() == tmp_path / "isolated-home" / "meniscus.db"
+
+
+_OLD_SCHEMA = """
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    content TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    metadata TEXT NOT NULL DEFAULT '{}',
+    extraction_status TEXT NOT NULL DEFAULT 'pending',
+    content_hash TEXT NOT NULL,
+    source_id TEXT,
+    UNIQUE(content_hash)
+);
+CREATE TABLE entities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_name TEXT NOT NULL,
+    normalized_form TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE entity_aliases (
+    entity_id INTEGER NOT NULL REFERENCES entities(id),
+    alias TEXT NOT NULL,
+    normalized_form TEXT NOT NULL UNIQUE
+);
+CREATE TABLE extractions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id),
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    extracted_at TEXT NOT NULL
+);
+CREATE TABLE facts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id),
+    extraction_id INTEGER NOT NULL REFERENCES extractions(id),
+    text TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE fact_entity_edges (
+    fact_id INTEGER NOT NULL REFERENCES facts(id),
+    entity_id INTEGER NOT NULL REFERENCES entities(id),
+    PRIMARY KEY (fact_id, entity_id)
+);
+CREATE VIRTUAL TABLE facts_fts USING fts5(text, content='facts', content_rowid='id');
+CREATE TRIGGER facts_fts_insert AFTER INSERT ON facts BEGIN
+    INSERT INTO facts_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER facts_fts_delete AFTER DELETE ON facts BEGIN
+    INSERT INTO facts_fts(facts_fts, rowid, text) VALUES('delete', old.id, old.text);
+END;
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+"""
+
+
+def _build_old_schema_db(path):
+    connection = db.get_connection(path)
+    connection.executescript(_OLD_SCHEMA)
+    connection.execute(
+        "INSERT INTO events (source, content, timestamp, content_hash) "
+        "VALUES ('cli', 'hello', '2026-01-01T00:00:00+00:00', 'hash-1')"
+    )
+    connection.execute(
+        "INSERT INTO extractions (event_id, provider, model, prompt_version, extracted_at) "
+        "VALUES (1, 'openrouter', 'test-model', 'extract-v1', '2026-01-01T00:00:01+00:00')"
+    )
+    connection.execute(
+        "INSERT INTO facts (event_id, extraction_id, text, position, created_at) "
+        "VALUES (1, 1, 'fact zero', 0, '2026-01-01T00:00:01+00:00'), "
+        "(1, 1, 'fact one', 1, '2026-01-01T00:00:01+00:00')"
+    )
+    connection.commit()
+    connection.close()
+
+
+def test_migration_002_backfills_content_derived_uids(db_path, monkeypatch):
+    from meniscus.identity import extraction_uid, fact_uid
+
+    monkeypatch.setattr(db, "EMBEDDING_PROVIDER", "none")
+    _build_old_schema_db(db_path)
+
+    connection = db.get_connection(db_path)
+    db.init_db(connection)
+
+    event = connection.execute("SELECT content_hash, uid FROM events").fetchone()
+    assert event["uid"] == event["content_hash"]
+
+    run = connection.execute(
+        "SELECT uid, provider, model, prompt_version, extracted_at FROM extractions"
+    ).fetchone()
+    assert run["uid"] == extraction_uid(
+        event["uid"], run["provider"], run["model"],
+        run["prompt_version"], run["extracted_at"],
+    )
+
+    for fact in connection.execute("SELECT uid, position, text FROM facts"):
+        assert fact["uid"] == fact_uid(run["uid"], fact["position"], fact["text"])
+
+    for table in ("events", "extractions", "facts"):
+        assert connection.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE uid IS NULL"
+        ).fetchone()[0] == 0
+    index_names = {
+        row[0]
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type='index'")
+    }
+    assert {"idx_events_uid", "idx_extractions_uid", "idx_facts_uid"} <= index_names
+    assert connection.execute(
+        "SELECT value FROM meta WHERE key='schema_version'"
+    ).fetchone()[0] == str(db.SCHEMA_VERSION)
+    connection.close()
+
+
+def test_migration_002_backs_up_populated_db_and_is_idempotent(db_path, monkeypatch, tmp_path):
+    monkeypatch.setattr(db, "EMBEDDING_PROVIDER", "none")
+    _build_old_schema_db(db_path)
+
+    connection = db.get_connection(db_path)
+    db.init_db(connection)
+    backups = list(tmp_path.glob("*.bak"))
+    assert len(backups) == 1  # populated DB was snapshotted before migrating
+
+    # Second init: schema_version is current -> no migration, no second backup.
+    db.init_db(connection)
+    assert len(list(tmp_path.glob("*.bak"))) == 1
+
+    # The backup is the pre-migration state: openable, rows intact, no uid column.
+    backup_conn = sqlite3.connect(backups[0])
+    assert backup_conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0] == 2
+    backup_cols = {r[1] for r in backup_conn.execute("PRAGMA table_info(facts)")}
+    assert "uid" not in backup_cols
+    backup_conn.close()
+    connection.close()
+
+
+def test_fresh_db_gets_uids_without_backup_files(db_path, monkeypatch, tmp_path):
+    monkeypatch.setattr(db, "EMBEDDING_PROVIDER", "none")
+    connection = db.get_connection(db_path)
+    db.init_db(connection)
+    assert list(tmp_path.glob("*.bak")) == []
+    for table in ("events", "extractions", "facts"):
+        cols = {r[1] for r in connection.execute(f"PRAGMA table_info({table})")}
+        assert "uid" in cols, table
+    connection.close()

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from meniscus.chunker import chunk_content
 from meniscus.db import transactional
+from meniscus.identity import event_uid
 from meniscus.meniscus_types import ExtractionStatus
 
 _SUPPORTED_EXTENSIONS = {".txt", ".md"}
@@ -69,8 +70,8 @@ def ingest_event(
             cursor = txn.execute(
                 "INSERT INTO events "
                 "(source, content, timestamp, metadata, extraction_status, "
-                "content_hash, source_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "content_hash, source_id, uid) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     source,
                     chunk,
@@ -79,6 +80,7 @@ def ingest_event(
                     ExtractionStatus.PENDING,
                     content_hash,
                     source_id,
+                    event_uid(content_hash),
                 ),
             )
             event_ids.append(int(cursor.lastrowid))

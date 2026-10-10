@@ -413,3 +413,31 @@ def test_fresh_db_gets_uids_without_backup_files(db_path, monkeypatch, tmp_path)
         cols = {r[1] for r in connection.execute(f"PRAGMA table_info({table})")}
         assert "uid" in cols, table
     connection.close()
+
+
+def test_retraction_schema_present_on_fresh_db(conn):
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
+    assert "retraction_state" in columns
+    tables = {
+        row["name"]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    }
+    assert "retractions" in tables
+    conn.execute(
+        "INSERT INTO events (source, content, timestamp, content_hash, uid) "
+        "VALUES ('t', 'c', '2026-01-05T12:00:00+00:00', 'h1', 'u1')"
+    )
+    state = conn.execute("SELECT retraction_state FROM events").fetchone()["retraction_state"]
+    assert state == "active"
+
+
+def test_retraction_kind_check_constraint(conn):
+    conn.execute(
+        "INSERT INTO events (source, content, timestamp, content_hash, uid) "
+        "VALUES ('t', 'c', '2026-01-05T12:00:00+00:00', 'h2', 'u2')"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO retractions (event_id, event_uid, kind, created_at) "
+            "VALUES (1, 'u2', 'bogus', '2026-01-05T12:00:00+00:00')"
+        )

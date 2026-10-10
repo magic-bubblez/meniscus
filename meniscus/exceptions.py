@@ -27,3 +27,7 @@ class DatabaseError(MeniscusError):
 
 class SpendCeilingError(MeniscusError):
     """Raised when a bulk extraction run's estimated token cost exceeds the ceiling."""
+
+
+class RetractionError(MeniscusError):
+    """Raised when a forget/undo/purge action is invalid for an event's state."""

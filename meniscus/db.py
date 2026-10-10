@@ -244,9 +244,32 @@ def _migration_002_content_derived_uids(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_facts_uid ON facts(uid)")
 
 
+def _migration_003_add_retractions(conn: sqlite3.Connection) -> None:
+    """Add the denormalized visibility column behind the forget ledger.
+
+    ``CREATE TABLE IF NOT EXISTS`` in schema.sql creates the ``retractions``
+    table on any database, but cannot add a column to an existing ``events``
+    table.  All pre-existing events are visible (``active``) by definition — no
+    retraction has ever been recorded against them.  The index is created here
+    rather than in schema.sql because schema.sql runs before migrations, when
+    the column may not exist yet.
+    """
+
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
+    if "retraction_state" not in columns:
+        conn.execute(
+            "ALTER TABLE events ADD COLUMN retraction_state TEXT NOT NULL DEFAULT 'active'"
+        )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_events_retraction_state "
+        "ON events(retraction_state)"
+    )
+
+
 _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (1, _migration_001_drop_events_fts),
     (2, _migration_002_content_derived_uids),
+    (3, _migration_003_add_retractions),
 )
 
 SCHEMA_VERSION = max(version for version, _ in _MIGRATIONS)

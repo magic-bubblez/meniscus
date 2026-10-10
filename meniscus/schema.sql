@@ -11,6 +11,10 @@ CREATE TABLE IF NOT EXISTS events (
     -- uid name).  Unique index created by migration 002 in db.py for both
     -- fresh and migrated databases.
     uid TEXT,
+    -- Current visibility, denormalized from retractions.  Its index is created
+    -- by migration 003 in db.py (the column does not exist yet on old databases
+    -- when this script runs).
+    retraction_state TEXT NOT NULL DEFAULT 'active',
     UNIQUE(content_hash)
 );
 
@@ -60,6 +64,18 @@ CREATE TABLE IF NOT EXISTS fact_entity_edges (
     PRIMARY KEY (fact_id, entity_id)
 );
 
+-- Append-only forget ledger: the latest retraction per event wins.
+-- events.retraction_state is the denormalized current state, maintained in the
+-- same transaction as every insert here; this table is the audit truth.
+CREATE TABLE IF NOT EXISTS retractions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id),
+    event_uid TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('tombstone', 'purge', 'undo')),
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+
 -- =============================================================
 -- INDEXES
 -- =============================================================
@@ -68,6 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_events_extraction_status ON events(extraction_sta
 CREATE INDEX IF NOT EXISTS idx_events_content_hash ON events(content_hash);
 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_events_source_id ON events(source_id);
+CREATE INDEX IF NOT EXISTS idx_retractions_event_id ON retractions(event_id);
 CREATE INDEX IF NOT EXISTS idx_entities_normalized_form ON entities(normalized_form);
 CREATE INDEX IF NOT EXISTS idx_entity_aliases_normalized_form ON entity_aliases(normalized_form);
 CREATE INDEX IF NOT EXISTS idx_facts_event_id ON facts(event_id);

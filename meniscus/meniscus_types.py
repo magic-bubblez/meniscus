@@ -10,3 +10,19 @@ class ExtractionStatus(StrEnum):
 
     PENDING = "pending"
     COMPLETED = "completed"
+
+
+class RetractionKind(StrEnum):
+    """One append-only retraction action recorded against an event."""
+
+    TOMBSTONE = "tombstone"
+    PURGE = "purge"
+    UNDO = "undo"
+
+
+class RetractionState(StrEnum):
+    """Denormalized current visibility of an event, derived from its retractions."""
+
+    ACTIVE = "active"
+    TOMBSTONED = "tombstoned"
+    PURGED = "purged"

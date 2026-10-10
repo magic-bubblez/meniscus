@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from meniscus.config import CUSTOM_PROVIDER
 from meniscus.home import load_env
-from meniscus.meniscus_types import ExtractionStatus
+from meniscus.meniscus_types import ExtractionStatus, RetractionState
 
 load_env()
 
@@ -229,6 +229,12 @@ _AGE_JUST_NOW_SECONDS = 90
 _AGE_MINUTES_SECONDS = 90 * _SECONDS_PER_MINUTE
 _AGE_HOURS_SECONDS = 2 * _SECONDS_PER_DAY
 _STALE_CAPTURE_SECONDS = _SECONDS_PER_DAY
+
+# `men forget` interaction vocabulary — one spelling each, used by prompt and parser.
+_FORGET_PREVIEW_CHARS = 200
+_FORGET_SELECT_ALL = "all"
+_FORGET_SELECT_QUIT = "q"
+_PURGE_CONFIRM_WORD = "purge"
 
 
 def _print_banner() -> None:
@@ -712,6 +718,7 @@ def help_command() -> None:
     click.echo("    men watch           capture Claude Code / Codex sessions in real-time")
     click.echo("    men import <path>   bulk-import a file or directory into memory")
     click.echo("    men process         process any pending events (extract facts)")
+    click.echo("    men forget <id|phrase>   hide an event (reversible) or --purge it (secrets)")
     click.echo("")
 
     click.echo("  INSPECT")
@@ -720,6 +727,7 @@ def help_command() -> None:
     click.echo('    men sql "SELECT ..."  run a read-only SQL query against the DB')
     click.echo("    men list events     browse stored events")
     click.echo("    men show event N    full detail for event N")
+    click.echo("    men list forgotten  audit trail of forgotten events")
     click.echo("")
 
     click.echo("  CONFIGURATION")
@@ -1564,6 +1572,161 @@ def watch(
 
 
 @cli.command()
+@click.argument("target")
+@click.option(
+    "--purge",
+    "purge_flag",
+    is_flag=True,
+    help="Hard-delete content, facts, and embeddings (irreversible; secrets).",
+)
+@click.option("--undo", "undo_flag", is_flag=True, help="Lift a tombstone from event TARGET.")
+@click.option("--reason", default=None, help="Optional reason recorded in the audit trail.")
+def forget(target: str, purge_flag: bool, undo_flag: bool, reason: str | None) -> None:
+    """Forget an event: TARGET is an event id or a phrase to search for.
+
+    Default is a reversible tombstone (undo with `men forget --undo <id>`).
+    `--purge` destroys the content irreversibly, leaving a hash-only stub so
+    the same content can never be re-ingested. Inspect with `men list forgotten`.
+    """
+
+    from meniscus.db import get_connection, init_db
+    from meniscus.exceptions import RetractionError
+    from meniscus.forgetting import (
+        purge_event,
+        resolve_forget_candidates,
+        tombstone_event,
+        undo_tombstone,
+    )
+    from meniscus.providers import get_embedding_if_available
+
+    if purge_flag and undo_flag:
+        raise click.UsageError("--purge and --undo cannot be combined.")
+
+    conn = get_connection()
+    try:
+        init_db(conn)
+
+        if undo_flag:
+            event_id = _parse_event_id(target)
+            if event_id is None:
+                raise click.UsageError("--undo requires an event id, not a phrase.")
+            try:
+                undo_tombstone(conn, event_id, reason)
+            except RetractionError as exc:
+                raise click.ClickException(str(exc)) from exc
+            click.echo(f"Event {event_id} restored.")
+            return
+
+        event_id = _parse_event_id(target)
+        if event_id is not None:
+            event_ids = [event_id]
+            _show_forget_preview(conn, event_id)
+        else:
+            embedding_model = get_embedding_if_available()
+            candidates = resolve_forget_candidates(conn, target, embedding_model)
+            event_ids = _pick_forget_candidates(candidates)
+            if not event_ids:
+                return
+
+        if purge_flag:
+            _confirm_and_purge(conn, event_ids, reason, purge_event)
+        else:
+            _confirm_and_tombstone(conn, event_ids, reason, tombstone_event)
+    finally:
+        conn.close()
+
+
+def _parse_event_id(target: str) -> int | None:
+    try:
+        return int(target)
+    except ValueError:
+        return None
+
+
+def _show_forget_preview(conn, event_id: int) -> None:
+    row = conn.execute(
+        "SELECT content, timestamp, source, retraction_state FROM events WHERE id = ?",
+        (event_id,),
+    ).fetchone()
+    if row is None:
+        raise click.ClickException(f"Event {event_id} not found.")
+    fact_count = conn.execute(
+        "SELECT COUNT(*) FROM facts WHERE event_id = ?", (event_id,)
+    ).fetchone()[0]
+    preview = row["content"][:_FORGET_PREVIEW_CHARS].replace("\n", " ")
+    click.echo(f"Event {event_id}  [{row['timestamp'][:19]}]  {row['source']}")
+    click.echo(f"  {fact_count} fact(s) derived")
+    click.echo(f"  {preview}")
+
+
+def _pick_forget_candidates(candidates) -> list[int]:
+    if not candidates:
+        click.echo("No matching events found.")
+        return []
+    click.echo("Matching events:")
+    for index, candidate in enumerate(candidates, start=1):
+        click.echo(
+            f"  [{index}] event {candidate.event_id:>5} | {candidate.timestamp[:10]} | "
+            f"{candidate.snippet}"
+        )
+    raw = click.prompt(
+        f"Forget which? (numbers like 1,3 / {_FORGET_SELECT_ALL} / {_FORGET_SELECT_QUIT} to quit)",
+        default=_FORGET_SELECT_QUIT,
+        show_default=False,
+    ).strip().lower()
+    if raw == _FORGET_SELECT_QUIT or not raw:
+        click.echo("Nothing forgotten.")
+        return []
+    if raw == _FORGET_SELECT_ALL:
+        return [c.event_id for c in candidates]
+    picked: list[int] = []
+    for token in raw.replace(",", " ").split():
+        if not token.isdigit() or not (1 <= int(token) <= len(candidates)):
+            raise click.UsageError(f"Invalid selection: {token!r}")
+        event_id = candidates[int(token) - 1].event_id
+        if event_id not in picked:
+            picked.append(event_id)
+    return picked
+
+
+def _confirm_and_tombstone(conn, event_ids: list[int], reason: str | None, tombstone) -> None:
+    from meniscus.exceptions import RetractionError
+
+    label = f"{len(event_ids)} event(s)" if len(event_ids) > 1 else f"event {event_ids[0]}"
+    if not click.confirm(f"Tombstone {label}? (reversible with `men forget --undo <id>`)"):
+        click.echo("Nothing forgotten.")
+        return
+    for event_id in event_ids:
+        try:
+            tombstone(conn, event_id, reason)
+            click.echo(f"Event {event_id} forgotten (tombstoned).")
+        except RetractionError as exc:
+            click.echo(f"Skipped event {event_id}: {exc}", err=True)
+
+
+def _confirm_and_purge(conn, event_ids: list[int], reason: str | None, purge) -> None:
+    from meniscus.exceptions import RetractionError
+
+    label = f"{len(event_ids)} event(s)" if len(event_ids) > 1 else f"event {event_ids[0]}"
+    click.echo(
+        f"PURGE destroys the content of {label} permanently. "
+        "Facts, search index entries, and embeddings are deleted; only a hash stub remains."
+    )
+    typed = click.prompt(
+        f"Type '{_PURGE_CONFIRM_WORD}' to confirm", default="", show_default=False
+    ).strip().lower()
+    if typed != _PURGE_CONFIRM_WORD:
+        click.echo("Nothing purged.")
+        return
+    for event_id in event_ids:
+        try:
+            purge(conn, event_id, reason)
+            click.echo(f"Event {event_id} purged.")
+        except RetractionError as exc:
+            click.echo(f"Skipped event {event_id}: {exc}", err=True)
+
+
+@cli.command()
 @click.argument("question")
 @click.option("--json", "as_json", is_flag=True, help="Print raw structured facts.")
 @click.option("--limit", default=None, type=int, help="Maximum facts to return.")
@@ -1788,7 +1951,9 @@ def list_events(
     if source is not None:
         clauses.append("source = ?")
         params.append(source)
-    where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    clauses.append("retraction_state = ?")
+    params.append(RetractionState.ACTIVE)
+    where = f"WHERE {' AND '.join(clauses)} "
     params.append(max(limit, 0))
 
     conn = _read_connection()
@@ -1812,6 +1977,29 @@ def list_events(
         conn.close()
 
 
+@list_group.command("forgotten")
+@click.option("--limit", default=50, show_default=True, help="Number of retractions to show.")
+def list_forgotten(limit: int) -> None:
+    """Show the forget audit trail: every tombstone, purge, and undo."""
+
+    from meniscus.forgetting import list_retractions
+
+    conn = _read_connection()
+    try:
+        rows = list_retractions(conn)[: max(limit, 0)]
+        if not rows:
+            click.echo("Nothing forgotten.")
+            return
+        for row in rows:
+            reason = f"  ({row['reason']})" if row["reason"] else ""
+            click.echo(
+                f"[{row['kind']:<9}] event {row['event_id']:>5} | now {row['retraction_state']:<10} | "
+                f"{row['created_at'][:19]} | {row['source']}{reason}"
+            )
+    finally:
+        conn.close()
+
+
 @cli.group("show")
 def show_group() -> None:
     """Show details for an event."""
@@ -1824,9 +2012,15 @@ def show_event(event_id: int) -> None:
 
     conn = _read_connection()
     try:
-        event = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+        event = conn.execute(
+            "SELECT * FROM events WHERE id = ? AND retraction_state = ?",
+            (event_id, RetractionState.ACTIVE),
+        ).fetchone()
         if event is None:
-            click.echo(f"Event {event_id} not found.", err=True)
+            click.echo(
+                f"Event {event_id} not found (it may be forgotten — see `men list forgotten`).",
+                err=True,
+            )
             sys.exit(1)
 
         entities = conn.execute(

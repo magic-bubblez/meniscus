@@ -12,6 +12,7 @@ from meniscus.chunker import chunk_content
 from meniscus.db import transactional
 from meniscus.identity import event_uid
 from meniscus.meniscus_types import ExtractionStatus
+from meniscus.scrub import scrub_secrets
 
 _SUPPORTED_EXTENSIONS = {".txt", ".md"}
 
@@ -46,6 +47,9 @@ def ingest_event(
 ) -> list[int]:
     """Persist raw content as one or more pending events."""
 
+    # Scrub BEFORE chunking: content_hash (and the content-derived uid) must be
+    # computed over the scrubbed text, never the raw text.
+    content = scrub_secrets(content)
     normalized_timestamp = _normalize_timestamp(timestamp)
     metadata = {} if metadata is None else metadata
     chunks = chunk_content(content)

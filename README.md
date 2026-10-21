@@ -6,6 +6,7 @@
 
 Local, structured memory for AI agents—in one SQLite file on your machine.
 
+[![CI](https://github.com/magic-bubblez/meniscus/actions/workflows/ci.yml/badge.svg)](https://github.com/magic-bubblez/meniscus/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/meniscus?label=PyPI&color=2446c7)](https://pypi.org/project/meniscus/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-d88ca6)](LICENSE)
 
@@ -162,13 +163,24 @@ Passive transcript adapters currently recognize Claude Code and Codex session fi
 | `men tables` | List database tables and row counts |
 | `men sql "SELECT text FROM facts LIMIT 10"` | Run a read-only SQL query |
 
+### Forget
+
+| Command | Purpose |
+|---|---|
+| `men forget "phrase"` | Find matching events and choose which to hide (reversible) |
+| `men forget 42` | Hide one event by id (reversible) |
+| `men forget --undo 42` | Lift a tombstone |
+| `men forget --purge 42` | Permanently destroy an event's content |
+| `men list forgotten` | Show the audit trail of every tombstone, purge, and undo |
+
 Run `men [COMMAND] --help` for every option accepted by a command.
 
 ## Where data lives
 
 | Path | Contents |
 |---|---|
-| `~/.meniscus/meniscus.db` | Events, facts, entities, embeddings, and ingestion cursors |
+| `~/.meniscus/meniscus.db` | Events, facts, entities, embeddings, retractions, and ingestion cursors |
+| `~/.meniscus/meniscus.db.pre-migration-v*.bak` | Snapshots taken automatically before a schema upgrade |
 | `~/.meniscus/config.toml` | Active provider, model, and runtime settings |
 | `~/.meniscus/.env` | Provider API keys, stored with private file permissions |
 
@@ -190,6 +202,17 @@ men watch --stop     # stop capturing
 Both commands report what actually happened, and capture stays off after `--stop` until you start it again.
 
 If memory seems to have stopped growing, `men status` shows how long ago the last event landed and `men doctor` checks that the database still accepts new events.
+
+## Forgetting and secrets
+
+Meniscus is append-only, so forgetting is explicit and audited rather than an edit.
+
+- **Tombstone (default).** `men forget <id|phrase>` hides an event, and every fact derived from it, from all reads, including `meniscus_recall`. Undo it with `men forget --undo <id>`.
+- **Purge.** `men forget --purge <id|phrase>` permanently destroys the event's content along with its facts, search entries, and embeddings. Only a hash-only stub remains, so the same content is skipped if it is ever captured again. A purge asks you to type `purge` and cannot be undone.
+- **Audit trail.** Every tombstone, undo, and purge is recorded in an append-only `retractions` table. `men list forgotten` shows it.
+- **Secrets stay out.** API keys, GitHub, Slack, and AWS tokens, JWTs, private keys, and passwords in URLs are replaced with `[REDACTED:<kind>]` before an event is stored, hashed, or sent to your model provider. Redaction is pattern-based and best-effort; `men forget --purge` is the backstop.
+
+Forgetting is a command-line action only. Connected agents can recall and log, but they cannot forget.
 
 ## How retrieval works
 
@@ -230,7 +253,7 @@ uv sync --all-extras
 uv run pytest -q
 ```
 
-Meniscus is alpha software. Before upgrading, copy `~/.meniscus/meniscus.db` if the memory matters to you.
+Meniscus is alpha software. When an upgrade changes the database schema, it first saves a snapshot next to the database as `meniscus.db.pre-migration-v<N>.<timestamp>.bak`. Copy `~/.meniscus/meniscus.db` yourself too if the memory matters to you.
 
 ## License
 
